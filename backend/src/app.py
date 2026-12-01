@@ -142,10 +142,15 @@ async def health_check(db: Session = Depends(get_db)):
         return {
             "status": "healthy",
             "database": "connected",
-            "tasks_count": tasks_count
+            "tasks_count": tasks_count,
+            "environment": os.getenv("ENVIRONMENT", "development")
         }
     except Exception as e:
-        return{"status": "unhealthy", "database": str(e)}
+        return {
+            "status": "unhealthy",
+            "database": str(e),
+            "environment": os.getenv("ENVIRONMENT", "development")
+        }
 
 @app.get("/tasks", response_model=List[Task])
 async def get_tasks(

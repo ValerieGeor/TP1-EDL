@@ -33,12 +33,14 @@ def test_root_endpoint(client):
     assert "Welcome to TaskFlow API" in response.json()["message"]
 
 
-def test_health_check(client):
+def test_health_check(client, monkeypatch):
     """EXEMPLE : Un autre test de point de terminaison GET simple."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
     response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json()["status"] == "healthy"
+    assert response.json()["environment"] == "production"
     #assert response.json()["status"] == "BROKEN" #faux pour test
 
 
