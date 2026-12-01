@@ -7,13 +7,23 @@ TP 1 & 2: Uses in-memory storage for simplicity
 TP 3: Will introduce PostgreSQL database (see migration guide)
 """
 
-from typing import List, Optional, Dict
+from typing import List, Optional
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from enum import Enum
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import logging
+
+import uuid
+from fastapi import Depends
+from sqlalchemy.orm import Session
+from sqlalchemy import text
+from .database import SessionLocal, get_db, init_db
+from .models import TaskModel, TaskStatus, TaskPriority
+
+from fastapi.middleware.cors import CORSMiddleware
+import os
+
 
 # Configure logging
 logging.basicConfig(
@@ -26,20 +36,6 @@ logger = logging.getLogger("taskflow")
 # =============================================================================
 # ENUMS & MODELS
 # =============================================================================
-
-class TaskStatus(str, Enum):
-    """Task status enum - simpler than SQLAlchemy version."""
-    TODO = "todo"
-    IN_PROGRESS = "in_progress"
-    DONE = "done"
-
-
-class TaskPriority(str, Enum):
-    """Task priority enum - simpler than SQLAlchemy version."""
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-
 
 class TaskCreate(BaseModel):
     """Model for creating a new task."""
@@ -62,35 +58,29 @@ class TaskUpdate(BaseModel):
 
 
 class Task(TaskCreate):
-    """Model for a task with ID and timestamps."""
-    id: int  # Integer ID instead of UUID string - simpler!
+    """Model for task response."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    title: str
+    description: Optional[str] = None
+    status: TaskStatus
+    priority: TaskPriority
+    assignee: Optional[str] = None
+    due_date: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
 
-# =============================================================================
-# IN-MEMORY STORAGE (for TP 1 & 2)
-# =============================================================================
-
-# Simple dictionary to store tasks
-# In TP 3, this will be replaced with PostgreSQL database
-tasks_db: Dict[int, Task] = {}
-next_id = 1
-
-
-def get_next_id() -> int:
-    """Get next available task ID."""
-    global next_id
-    current_id = next_id
-    next_id += 1
-    return current_id
-
-
 def clear_tasks():
-    """Clear all tasks - useful for testing."""
-    global tasks_db, next_id
-    tasks_db = {}
-    next_id = 1
+    """Clear persisted tasks; used to isolate API tests."""
+    init_db()
+    db = SessionLocal()
+    try:
+        db.query(TaskModel).delete()
+        db.commit()
+    finally:
+        db.close()
 
 
 # =============================================================================
@@ -99,9 +89,10 @@ def clear_tasks():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Runs once at startup (before yield) and once at shutdown (after yield)."""
+    """Lifecycle manager - initialise la DB au démarrage."""
     logger.info("🚀 TaskFlow backend starting up...")
-    logger.info("Using in-memory storage (no database)")
+    init_db() # Crée les tables
+    logger.info("✅ Database initialized")
     yield
     logger.info("🛑 TaskFlow backend shutting down...")
 
@@ -114,6 +105,18 @@ app = FastAPI(
     redoc_url="/redoc",
     lifespan=lifespan,
 )
+
+# Configuration CORS pour le frontend
+cors_origins_str = os.getenv("CORS_ORIGINS", "http://localhost:5173")
+cors_origins = [origin.strip() for origin in cors_origins_str.split(",")]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 
 # =============================================================================
@@ -131,108 +134,99 @@ async def root():
 
 
 @app.get("/health")
-async def health_check():
-    """Simple health check endpoint."""
-    return {
-        "status": "healthy",
-        "tasks_count": len(tasks_db)
-    }
-
+async def health_check(db: Session = Depends(get_db)):
+    """Health check with database status."""
+    try:
+        db.execute(text("SELECT 1"))
+        tasks_count = db.query(TaskModel).count()
+        return {
+            "status": "healthy",
+            "database": "connected",
+            "tasks_count": tasks_count
+        }
+    except Exception as e:
+        return{"status": "unhealthy", "database": str(e)}
 
 @app.get("/tasks", response_model=List[Task])
 async def get_tasks(
     status: Optional[TaskStatus] = None,
     priority: Optional[TaskPriority] = None,
-    assignee: Optional[str] = None
-) -> List[Task]:
-    """
-    Get all tasks with optional filtering.
+    assignee: Optional[str] = None,
+    db: Session = Depends(get_db) # ← Toujours en dernier dans les param
+):
+    """Get all tasks with optional filtering."""
+    query = db.query(TaskModel)
 
-    Query parameters:
-    - status: Filter by task status (todo, in_progress, done)
-    - priority: Filter by priority (low, medium, high)
-    - assignee: Filter by assignee email
-    """
-    tasks = list(tasks_db.values())
+    if status is not None:
+        query = query.filter(TaskModel.status == status)
+    if priority is not None:
+        query = query.filter(TaskModel.priority == priority)
+    if assignee is not None:
+        query = query.filter(TaskModel.assignee == assignee)
 
-    # Apply filters
-    if status:
-        tasks = [t for t in tasks if t.status == status]
-    if priority:
-        tasks = [t for t in tasks if t.priority == priority]
-    if assignee:
-        tasks = [t for t in tasks if t.assignee == assignee]
-
-    return tasks
+    return query.all()
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
-async def get_task(task_id: int) -> Task:
+async def get_task(task_id: str, db: Session = Depends(get_db)) -> Task:
     """Get a single task by ID."""
-    if task_id not in tasks_db:
+    task = db.query(TaskModel).filter(TaskModel.id == task_id).first()
+    if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
-    return tasks_db[task_id]
+    return task
 
 
 @app.post("/tasks", response_model=Task, status_code=201)
-async def create_task(task_data: TaskCreate) -> Task:
+async def create_task(
+    task_data: TaskCreate, db: Session = Depends(get_db)
+) -> Task:
     """Create a new task."""
-    # Validate title is not empty
     if not task_data.title or not task_data.title.strip():
         raise HTTPException(status_code=422, detail="Title cannot be empty")
 
-    # Create new task with auto-generated ID
-    task_id = get_next_id()
-    now = datetime.now(timezone.utc)
-
-    task = Task(
-        id=task_id,
-        title=task_data.title,
-        description=task_data.description,
-        status=task_data.status,
-        priority=task_data.priority,
-        assignee=task_data.assignee,
-        due_date=task_data.due_date,
-        created_at=now,
-        updated_at=now
+    task = TaskModel(
+        id=str(uuid.uuid4()),
+        **task_data.model_dump()
     )
-
-    tasks_db[task_id] = task
-    logger.info(f"Task created successfully: {task_id}")
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+    logger.info(f"Task created successfully: {task.id}")
     return task
 
 
 @app.put("/tasks/{task_id}", response_model=Task)
-async def update_task(task_id: int, updates: TaskUpdate) -> Task:
+async def update_task(
+    task_id: str, updates: TaskUpdate, db: Session = Depends(get_db)
+) -> Task:
     """
     Update an existing task (partial update supported).
     """
-    if task_id not in tasks_db:
+    task = db.query(TaskModel).filter(TaskModel.id == task_id).first()
+    if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 
-    task = tasks_db[task_id]
     changed_fields = updates.model_dump(exclude_unset=True)
-
-    updated_task = task.model_copy(
-        update={
-            **changed_fields,
-            "updated_at": datetime.now(timezone.utc)
-        }
-    )
-    tasks_db[task_id] = updated_task
+    for field, value in changed_fields.items():
+        setattr(task, field, value)
+    task.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(task)
     logger.info(f"Task updated successfully: {task_id}")
-    return updated_task
+    return task
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
-async def delete_task(task_id: int):
+async def delete_task(task_id: str, db: Session = Depends(get_db)):
     """
     Delete a task by ID.
     """
-    if task_id not in tasks_db:
+    task = db.query(TaskModel).filter(TaskModel.id == task_id).first()
+    if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
 
-    del tasks_db[task_id]
+    db.delete(task)
+    db.commit()
     logger.info(f"Task deleted successfully: {task_id}")
 
 
