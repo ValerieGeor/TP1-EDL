@@ -6,7 +6,7 @@ pydantic==2.14.1
 httpx2==2.16.0
 
 # Base de données (TP 3)
-sqlalchemy==2.1.6
+sqlalchemy==2.1.9
 psycopg2-binary==2.9.13
 
 # Tests
