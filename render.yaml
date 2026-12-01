@@ -10,9 +10,9 @@ services:
     rootDir: backend
     envVars:
       - key: DATABASE_URL
-      sync: false # Configuré manuellement
+        sync: false # Configuré manuellement
       - key: CORS_ORIGINS
-      sync: false
+        sync: false
     healthCheckPath: /health
 
   # Frontend React
